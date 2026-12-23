@@ -1,4 +1,5 @@
 import AppKit
+import CoreAudio
 import Sparkle
 import UserNotifications
 
@@ -134,11 +135,217 @@ enum NowPlaying {
         return (try? JSONDecoder().decode(Info.self, from: r.out))?.payload.isPlaying == true
     }
 
-    /// Pauses the current Now Playing app if it is playing; the returned closure resumes it.
-    static func pause() -> () -> Void {
-        guard isPlaying() else { return {} }
-        _ = perl("pause")
-        return { _ = perl("play") }
+    static func send(_ command: String) { _ = perl(command) }
+
+    /// Pauses the current Now Playing app if it is playing; returns whether anything was paused.
+    static func pauseIfPlaying() -> Bool {
+        guard isPlaying() else { return false }
+        send("pause")
+        Thread.sleep(forTimeInterval: 0.2)   // let the player stop IO before coreaudiod is killed
+        return true
+    }
+}
+
+/// Tracks CoreAudio HAL reconnection across `coreaudiod` restarts so playback isn't resumed while
+/// client apps still hold stale `AudioDeviceID`s (which fails with `!dev` / `-66681` under load).
+final class AudioHAL {
+    struct Epoch {
+        let restartCount: Int
+        let deviceID: AudioDeviceID
+        let coreaudiodPID: Int32?
+    }
+
+    private let system = AudioObjectID(kAudioObjectSystemObject)
+    private let queue = DispatchQueue(label: "popfix.hal")
+    private let cond = NSCondition()
+    private var restartCount = 0
+    private var defaultOutChangedSinceRestart = false
+
+    func start() {
+        // Dispatch HAL notifications on CoreAudio's own thread rather than requiring a CFRunLoop.
+        var nullRunLoop: UnsafeRawPointer? = nil
+        var rlAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyRunLoop,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        AudioObjectSetPropertyData(system, &rlAddr, 0, nil, UInt32(MemoryLayout<UnsafeRawPointer?>.size), &nullRunLoop)
+
+        // Establish our HAL client connection up front so we receive the same reconnect/dOut wave as other apps.
+        _ = defaultOutputDeviceID()
+
+        var restartAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyServiceRestarted,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        AudioObjectAddPropertyListenerBlock(system, &restartAddr, queue) { [weak self] _, _ in
+            guard let self else { return }
+            self.cond.lock()
+            self.restartCount += 1
+            self.defaultOutChangedSinceRestart = false
+            self.cond.broadcast()
+            self.cond.unlock()
+        }
+
+        var dOutAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        AudioObjectAddPropertyListenerBlock(system, &dOutAddr, queue) { [weak self] _, _ in
+            guard let self else { return }
+            self.cond.lock()
+            self.defaultOutChangedSinceRestart = true
+            self.cond.broadcast()
+            self.cond.unlock()
+        }
+    }
+
+    func beginRestart() -> Epoch {
+        cond.lock()
+        let rc = restartCount
+        cond.unlock()
+        return Epoch(
+            restartCount: rc,
+            deviceID: defaultOutputDeviceID(),
+            coreaudiodPID: Self.coreaudiodPID()
+        )
+    }
+
+    /// Waits until `coreaudiod` has respawned AND our HAL client has received the post-restart
+    /// default-output update (the same broadcast wave other apps use to run `AUHAL::SelectDevice`),
+    /// plus a brief settle margin for busy clients to finish re-binding.
+    func waitForReady(since epoch: Epoch, timeout: TimeInterval = 12, settle: TimeInterval = 0.75) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        var pidChangedAt: Date?
+        var restartedAt: Date?
+        var liveDeviceAt: Date?
+
+        while Date() < deadline {
+            cond.lock()
+            let serviceRestarted = restartCount > epoch.restartCount
+            let dOutChanged = serviceRestarted && defaultOutChangedSinceRestart
+            cond.unlock()
+
+            let pidChanged: Bool = {
+                guard let old = epoch.coreaudiodPID, let cur = Self.coreaudiodPID() else { return false }
+                return cur != old
+            }()
+            if pidChanged && pidChangedAt == nil { pidChangedAt = Date() }
+
+            let reconnected = serviceRestarted
+                || (pidChangedAt.map { Date().timeIntervalSince($0) >= 1.5 } ?? false)
+
+            if reconnected {
+                if restartedAt == nil { restartedAt = Date() }
+                let dev = defaultOutputDeviceID()
+                let alive = dev != kAudioObjectUnknown && isAlive(dev)
+
+                if alive && dOutChanged {
+                    Thread.sleep(forTimeInterval: settle)
+                    return true
+                }
+                if alive && dev != epoch.deviceID {
+                    if liveDeviceAt == nil { liveDeviceAt = Date() }
+                    // Fallback if `dOut` fired before `ServiceRestarted` or only PID-change was observed.
+                    if let t = liveDeviceAt, Date().timeIntervalSince(t) >= 1.5 {
+                        return true
+                    }
+                } else {
+                    liveDeviceAt = nil
+                }
+
+                // Headless / no-output-device Mac: don't stall for the full timeout once coreaudiod is back.
+                if epoch.deviceID == kAudioObjectUnknown && dev == kAudioObjectUnknown,
+                   let t = restartedAt, Date().timeIntervalSince(t) >= 2.0 {
+                    return true
+                }
+            }
+
+            cond.lock()
+            cond.wait(until: min(deadline, Date().addingTimeInterval(0.1)))
+            cond.unlock()
+        }
+        return false
+    }
+
+    func defaultOutputDeviceID() -> AudioDeviceID {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var dev = AudioDeviceID(kAudioObjectUnknown)
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        guard AudioObjectGetPropertyData(system, &addr, 0, nil, &size, &dev) == noErr else {
+            return AudioDeviceID(kAudioObjectUnknown)
+        }
+        return dev
+    }
+
+    func isAlive(_ dev: AudioDeviceID) -> Bool {
+        guard dev != kAudioObjectUnknown else { return false }
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDeviceIsAlive,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var alive: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        return AudioObjectGetPropertyData(dev, &addr, 0, nil, &size, &alive) == noErr && alive != 0
+    }
+
+    /// True if any audio output device is currently running IO.
+    func isAnyOutputRunning() -> Bool {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(system, &addr, 0, nil, &size) == noErr, size > 0 else { return false }
+        let count = Int(size) / MemoryLayout<AudioDeviceID>.size
+        var devs = [AudioDeviceID](repeating: 0, count: count)
+        guard AudioObjectGetPropertyData(system, &addr, 0, nil, &size, &devs) == noErr else { return false }
+
+        for dev in devs {
+            var streamsAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyStreams,
+                mScope: kAudioDevicePropertyScopeOutput,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            var streamsSize: UInt32 = 0
+            guard AudioObjectGetPropertyDataSize(dev, &streamsAddr, 0, nil, &streamsSize) == noErr,
+                  streamsSize > 0 else { continue }
+
+            var runAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyDeviceIsRunningSomewhere,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            var running: UInt32 = 0
+            var runSize = UInt32(MemoryLayout<UInt32>.size)
+            if AudioObjectGetPropertyData(dev, &runAddr, 0, nil, &runSize, &running) == noErr && running != 0 {
+                return true
+            }
+        }
+        return false
+    }
+
+    func waitForOutputRunning(timeout: TimeInterval) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if isAnyOutputRunning() { return true }
+            Thread.sleep(forTimeInterval: 0.2)
+        }
+        return isAnyOutputRunning()
+    }
+
+    private static func coreaudiodPID() -> Int32? {
+        let out = run("/usr/bin/pgrep", ["-x", "coreaudiod"]).out
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return out.split(separator: "\n").first.flatMap { Int32($0) }
     }
 }
 
@@ -205,6 +412,7 @@ final class App: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelega
     let defaults = UserDefaults.standard
     let queue = DispatchQueue(label: "popfix.restart")
     let watcher = OverloadWatcher()
+    let hal = AudioHAL()
     // Created in applicationDidFinishLaunching (needs `self` as the user-driver delegate).
     var updater: SPUStandardUpdaterController!
     var updateAvailable = false
@@ -235,6 +443,7 @@ final class App: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelega
         updater = SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: nil, userDriverDelegate: self)
         Notifier.authorize { [self] in warnNotificationsBlocked() }
         watcher.start()
+        hal.start()
         queue.async {
             let v = passwordlessRestartEnabled()
             DispatchQueue.main.async { self.passwordless = v; if !v { self.promptPasswordlessSetup() } }
@@ -360,13 +569,38 @@ final class App: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelega
         }
         queue.async { [self] in
             let snap = Report.snapshot()
-            let resume = NowPlaying.pause()
+            let wasPlaying = NowPlaying.pauseIfPlaying()
+            let epoch = hal.beginRestart()
             let ok = restartCoreaudiod(interactive: interactive)
-            if ok { Thread.sleep(forTimeInterval: 2) }  // let coreaudiod come back before resuming
-            resume()
+            var action = "restarted coreaudiod"
+            if ok {
+                let t0 = Date()
+                let ready = hal.waitForReady(since: epoch)
+                let elapsed = String(format: "%.1fs", Date().timeIntervalSince(t0))
+                action = ready ? "restarted coreaudiod (HAL ready in \(elapsed))"
+                               : "restarted coreaudiod (HAL wait timed out after \(elapsed))"
+                if wasPlaying {
+                    NowPlaying.send("play")
+                    // Confirm audio output actually started. If the player still thinks it's playing
+                    // while no output device is running (e.g. AudioQueue hit !dev mid-rebind), toggle
+                    // pause/play once to force a fresh AudioDeviceStart on the new device ID.
+                    if !hal.waitForOutputRunning(timeout: 2.0) && NowPlaying.isPlaying() {
+                        NowPlaying.send("pause")
+                        Thread.sleep(forTimeInterval: 0.5)
+                        NowPlaying.send("play")
+                        let recovered = hal.waitForOutputRunning(timeout: 2.0)
+                        action += recovered ? "; retried resume (recovered)" : "; retried resume (no output IO)"
+                    }
+                }
+            } else if wasPlaying {
+                NowPlaying.send("play")
+            }
             DispatchQueue.main.async {
                 self.restarting = false
-                if ok { self.lastRestart = Date() }
+                if ok {
+                    self.lastRestart = Date()
+                    self.cooldownUntil = Date().addingTimeInterval(self.cooldown)
+                }
                 if !ok && !interactive && !self.failureNotified {
                     self.failureNotified = true
                     self.logDetection(why: "restart failed")
@@ -376,7 +610,7 @@ final class App: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelega
             // Clear the "Restarting…" notification; the result is posted as a new one so it alerts on its own.
             UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [restartID])
             Notifier.post("Restarted coreaudiod", "\(reason). Saving diagnostics to ~/Library/Logs/PopFix.", reveal: url)
-            Report.write(to: url, reason: reason, count: n, action: "restarted coreaudiod", snapshot: snap)
+            Report.write(to: url, reason: reason, count: n, action: action, snapshot: snap)
         }
     }
 
