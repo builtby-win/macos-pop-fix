@@ -1,5 +1,6 @@
 import AppKit
 import CoreAudio
+import Darwin
 import Sparkle
 import UserNotifications
 
@@ -107,7 +108,15 @@ enum NowPlaying {
     struct PausedApp {
         let bundleID: String?
         let pid: Int32?
-        let isChromium: Bool
+        private let chromiumCheck: () -> Bool
+
+        init(bundleID: String?, pid: Int32?, chromiumCheck: @escaping () -> Bool) {
+            self.bundleID = bundleID
+            self.pid = pid
+            self.chromiumCheck = chromiumCheck
+        }
+
+        var isChromium: Bool { chromiumCheck() }
     }
 
     private struct Info: Decodable {
@@ -135,21 +144,63 @@ enum NowPlaying {
         let payload: Payload
     }
 
-    /// Wrapper that keeps the adapter's run loop alive through one query after a command so it can deliver.
+    /// Single-shot Perl helper that loads `libMediaRemoteAdapter.dylib` once and can query + send
+    /// pause/play in the same process (halving fork/dyld latency on the restart critical path).
+    /// Captures C stdout via an anonymous unlinked temp file so large album artwork never blocks.
     private static let wrapper = """
-    my $script = shift @ARGV;
-    my $command = $ARGV[1];
-    do $script;
-    die $@ if $@;
-    main::get() if $command eq 'pause' || $command eq 'play';
+    use strict; use warnings; use DynaLoader; use POSIX qw(dup dup2);
+    $| = 1;
+    my ($dylib, $mode, $match_bid) = @ARGV;
+    my $lib = DynaLoader::dl_load_file($dylib) or die DynaLoader::dl_error();
+    for my $n (qw(bootstrap get play pause_command)) {
+        my $s = DynaLoader::dl_find_symbol($lib, "_$n") || DynaLoader::dl_find_symbol($lib, $n) or die $n;
+        DynaLoader::dl_install_xsub("main::$n", $s);
+    }
+    bootstrap();
+    sub capture_get {
+        open my $fh, "+>", undef or die $!;
+        my $saved = dup(1);
+        dup2(fileno($fh), 1);
+        main::get();
+        dup2($saved, 1);
+        POSIX::close($saved);
+        seek($fh, 0, 0);
+        local $/;
+        my $out = <$fh>;
+        close($fh);
+        return $out // "";
+    }
+    if ($mode eq 'get') {
+        print capture_get();
+    } elsif ($mode eq 'pause') {
+        main::pause_command();
+        capture_get();
+    } elsif ($mode eq 'play') {
+        main::play();
+        capture_get();
+    } elsif ($mode eq 'pause-if-playing') {
+        my $json = capture_get();
+        print $json;
+        if ($json =~ /"isPlaying"\\s*:\\s*true/) {
+            main::pause_command();
+            capture_get();
+        }
+    } elsif ($mode eq 'play-if-matching') {
+        my $json = capture_get();
+        print $json;
+        my ($bid) = $json =~ /"bundleIdentifier"\\s*:\\s*"([^"]*)"/;
+        if (!defined $match_bid || $match_bid eq "" || !defined $bid || $bid eq $match_bid) {
+            main::play();
+            capture_get();
+        }
+    }
     """
 
-    private static func perl(_ command: String) -> (status: Int32, out: Data)? {
-        guard let script = Bundle.main.path(forResource: "run", ofType: "pl"),
-              let lib = Bundle.main.privateFrameworksPath.map({ $0 + "/libMediaRemoteAdapter.dylib" }) else { return nil }
+    private static func perl(_ mode: String, _ extraArgs: [String] = []) -> (status: Int32, out: Data)? {
+        guard let lib = Bundle.main.privateFrameworksPath.map({ $0 + "/libMediaRemoteAdapter.dylib" }) else { return nil }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/perl")
-        p.arguments = ["-e", wrapper, script, lib, command]
+        p.arguments = ["-e", wrapper, lib, mode] + extraArgs
         let pipe = Pipe()
         p.standardOutput = pipe
         p.standardError = FileHandle.nullDevice
@@ -162,9 +213,8 @@ enum NowPlaying {
         return (p.terminationStatus, data)
     }
 
-    static func current() -> State? {
-        guard let r = perl("get"), r.status == 0,
-              let info = try? JSONDecoder().decode(Info.self, from: r.out) else { return nil }
+    private static func decodeState(_ data: Data) -> State? {
+        guard let info = try? JSONDecoder().decode(Info.self, from: data) else { return nil }
         return State(
             isPlaying: info.payload.isPlaying == true,
             bundleID: info.payload.bundleIdentifier,
@@ -172,17 +222,40 @@ enum NowPlaying {
         )
     }
 
+    static func current() -> State? {
+        guard let r = perl("get"), r.status == 0 else { return nil }
+        return decodeState(r.out)
+    }
+
     static func isPlaying() -> Bool { current()?.isPlaying == true }
 
     static func send(_ command: String) { _ = perl(command) }
 
-    /// Pauses the current Now Playing app if it is playing; returns details about what was paused.
+    /// Queries and pauses the current Now Playing app in a single Perl invocation.
+    /// Runs the Chromium AudioService check asynchronously so it overlaps with `coreaudiod` restart.
     static func pauseIfPlaying() -> PausedApp? {
-        guard let state = current(), state.isPlaying else { return nil }
-        let chromium = hasChromiumAudioService(pid: state.pid)
-        send("pause")
-        Thread.sleep(forTimeInterval: 0.2)   // let the player stop IO before coreaudiod is killed
-        return PausedApp(bundleID: state.bundleID, pid: state.pid, isChromium: chromium)
+        guard let r = perl("pause-if-playing"), r.status == 0,
+              let state = decodeState(r.out), state.isPlaying else { return nil }
+        let group = DispatchGroup()
+        var isChromium = false
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            isChromium = hasChromiumAudioService(pid: state.pid)
+            group.leave()
+        }
+        Thread.sleep(forTimeInterval: 0.15)   // let the player stop IO before coreaudiod is killed
+        return PausedApp(bundleID: state.bundleID, pid: state.pid) {
+            _ = group.wait(timeout: .now() + 1)
+            return isChromium
+        }
+    }
+
+    /// Resumes playback in a single Perl invocation if MediaRemote is still targeting `expectedBundleID`
+    /// (avoiding starting an unrelated background player if the paused app dropped out). Returns true if sent.
+    static func resumeIfMatching(bundleID expected: String?) -> Bool {
+        guard let r = perl("play-if-matching", [expected ?? ""]), r.status == 0 else { return false }
+        let activeBundle = decodeState(r.out)?.bundleID
+        return expected == nil || activeBundle == nil || activeBundle == expected
     }
 
     /// True if `pid` owns a Chromium/Electron AudioService utility helper (`audio.mojom.AudioService`).
@@ -271,7 +344,7 @@ final class AudioHAL {
     /// Waits until `coreaudiod` has respawned AND our HAL client has received the post-restart
     /// default-output update (the same broadcast wave other apps use to run `AUHAL::SelectDevice`),
     /// plus a brief settle margin for busy clients to finish re-binding.
-    func waitForReady(since epoch: Epoch, timeout: TimeInterval = 12, settle: TimeInterval = 0.75) -> Bool {
+    func waitForReady(since epoch: Epoch, timeout: TimeInterval = 12, settle: TimeInterval = 0.35) -> Bool {
         let deadline = Date().addingTimeInterval(timeout)
         var pidChangedAt: Date?
         var restartedAt: Date?
@@ -283,11 +356,10 @@ final class AudioHAL {
             let dOutChanged = serviceRestarted && defaultOutChangedSinceRestart
             cond.unlock()
 
-            let pidChanged: Bool = {
-                guard let old = epoch.coreaudiodPID, let cur = Self.coreaudiodPID() else { return false }
-                return cur != old
-            }()
-            if pidChanged && pidChangedAt == nil { pidChangedAt = Date() }
+            if !serviceRestarted && pidChangedAt == nil,
+               let old = epoch.coreaudiodPID, let cur = Self.coreaudiodPID(), cur != old {
+                pidChangedAt = Date()
+            }
 
             let reconnected = serviceRestarted
                 || (pidChangedAt.map { Date().timeIntervalSince($0) >= 1.5 } ?? false)
@@ -304,7 +376,7 @@ final class AudioHAL {
                 if alive && dev != epoch.deviceID {
                     if liveDeviceAt == nil { liveDeviceAt = Date() }
                     // Fallback if `dOut` fired before `ServiceRestarted` or only PID-change was observed.
-                    if let t = liveDeviceAt, Date().timeIntervalSince(t) >= 1.5 {
+                    if let t = liveDeviceAt, Date().timeIntervalSince(t) >= 1.0 {
                         return true
                     }
                 } else {
@@ -319,7 +391,7 @@ final class AudioHAL {
             }
 
             cond.lock()
-            cond.wait(until: min(deadline, Date().addingTimeInterval(0.1)))
+            cond.wait(until: min(deadline, Date().addingTimeInterval(0.025)))
             cond.unlock()
         }
         return false
@@ -384,14 +456,14 @@ final class AudioHAL {
             return false
         }
         guard setNominalSampleRate(dev, alt) == noErr else { return false }
-        let changed = waitForSampleRate(dev, target: alt, timeout: 0.6)
+        let changed = waitForSampleRate(dev, target: alt, timeout: 0.5)
         if changed {
-            Thread.sleep(forTimeInterval: 0.25)
+            Thread.sleep(forTimeInterval: 0.15)
         }
         _ = setNominalSampleRate(dev, orig)
-        _ = waitForSampleRate(dev, target: orig, timeout: 0.6)
+        _ = waitForSampleRate(dev, target: orig, timeout: 0.5)
         if changed {
-            Thread.sleep(forTimeInterval: 0.2)
+            Thread.sleep(forTimeInterval: 0.1)
         }
         return changed
     }
@@ -415,22 +487,22 @@ final class AudioHAL {
             _ = setDefaultOutputDevice(dev)
             let restoreEnd = Date().addingTimeInterval(0.5)
             while Date() < restoreEnd && defaultOutputDeviceID() != dev {
-                Thread.sleep(forTimeInterval: 0.05)
+                Thread.sleep(forTimeInterval: 0.02)
             }
-            Thread.sleep(forTimeInterval: 0.15)
+            Thread.sleep(forTimeInterval: 0.1)
             _ = AudioHardwareDestroyAggregateDevice(aggID)
         }
 
         let aliveEnd = Date().addingTimeInterval(1.0)
         while Date() < aliveEnd && !isAlive(aggID) {
-            Thread.sleep(forTimeInterval: 0.05)
+            Thread.sleep(forTimeInterval: 0.02)
         }
         guard setDefaultOutputDevice(aggID) == noErr else { return false }
         let switchEnd = Date().addingTimeInterval(0.5)
         while Date() < switchEnd && defaultOutputDeviceID() != aggID {
-            Thread.sleep(forTimeInterval: 0.05)
+            Thread.sleep(forTimeInterval: 0.02)
         }
-        Thread.sleep(forTimeInterval: 0.3)
+        Thread.sleep(forTimeInterval: 0.2)
         return true
     }
 
@@ -532,7 +604,7 @@ final class AudioHAL {
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
             if let cur = nominalSampleRate(dev), abs(cur - target) < 1.0 { return true }
-            Thread.sleep(forTimeInterval: 0.05)
+            Thread.sleep(forTimeInterval: 0.02)
         }
         if let cur = nominalSampleRate(dev), abs(cur - target) < 1.0 { return true }
         return false
@@ -568,15 +640,29 @@ final class AudioHAL {
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
             if isAnyOutputRunning() { return true }
-            Thread.sleep(forTimeInterval: 0.2)
+            Thread.sleep(forTimeInterval: 0.05)
         }
         return isAnyOutputRunning()
     }
 
+    /// In-process `coreaudiod` PID lookup via `KERN_PROC_ALL` (<1ms, zero subprocess spawns).
     private static func coreaudiodPID() -> Int32? {
-        let out = run("/usr/bin/pgrep", ["-x", "coreaudiod"]).out
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        return out.split(separator: "\n").first.flatMap { Int32($0) }
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0]
+        var size = 0
+        guard sysctl(&mib, 4, nil, &size, nil, 0) == 0, size > 0 else { return nil }
+        let count = size / MemoryLayout<kinfo_proc>.stride + 16
+        var procs = [kinfo_proc](repeating: kinfo_proc(), count: count)
+        size = count * MemoryLayout<kinfo_proc>.stride
+        guard sysctl(&mib, 4, &procs, &size, nil, 0) == 0 else { return nil }
+        let n = size / MemoryLayout<kinfo_proc>.stride
+        for i in 0..<n {
+            let match = withUnsafeBytes(of: procs[i].kp_proc.p_comm) { raw -> Bool in
+                guard let ptr = raw.baseAddress?.assumingMemoryBound(to: CChar.self) else { return false }
+                return strncmp(ptr, "coreaudiod", 16) == 0
+            }
+            if match { return procs[i].kp_proc.p_pid }
+        }
+        return nil
     }
 }
 
@@ -641,7 +727,8 @@ if CommandLine.arguments.contains("--enable-passwordless") {
 final class App: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate, SPUStandardUserDriverDelegate {
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     let defaults = UserDefaults.standard
-    let queue = DispatchQueue(label: "popfix.restart")
+    let queue = DispatchQueue(label: "popfix.restart", qos: .userInitiated)
+    let reportQueue = DispatchQueue(label: "popfix.report", qos: .utility)
     let watcher = OverloadWatcher()
     let hal = AudioHAL()
     // Created in applicationDidFinishLaunching (needs `self` as the user-driver delegate).
@@ -749,9 +836,9 @@ final class App: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelega
         Notifier.post("Audio popping detected",
                       "\(n) overloads/\(Int(window))s; not restarted automatically (\(why)). Click \"Restart audio now\" to fix it.",
                       reveal: url, offerRestart: true)
-        queue.async {
-            let snap = Report.snapshot()
-            Report.write(to: url, reason: "Pop detected, not restarted: \(why) (\(n) overloads/\(Int(window))s)", count: n, action: "none (detected only)", snapshot: snap)
+        let finishSnapshot = Report.beginSnapshot()
+        reportQueue.async {
+            Report.write(to: url, reason: "Pop detected, not restarted: \(why) (\(n) overloads/\(Int(window))s)", count: n, action: "none (detected only)", snapshot: finishSnapshot())
         }
     }
 
@@ -790,26 +877,34 @@ final class App: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelega
     }
 
     func restart(interactive: Bool, reason: String) {
+        guard !restarting else { return }
         restarting = true
         cooldownUntil = Date().addingTimeInterval(cooldown)
+        let startedAt = Date()
         let n = count
         let url = Report.newURL()
         let restartID = "restart-\(url.lastPathComponent)"
-        if !interactive {
-            Notifier.post("Audio popping detected", "\(n) overloads/\(Int(window))s. Restarting audio automatically…", id: restartID)
+        render()
+        if interactive {
+            Notifier.post("Restarting audio…", "Resetting coreaudiod — audio will resume in a moment.",
+                          silent: true, id: restartID)
+        } else {
+            Notifier.post("Audio popping detected", "\(n) overloads/\(Int(window))s. Restarting audio automatically…",
+                          silent: true, id: restartID)
         }
+        let finishSnapshot = Report.beginSnapshot()
         queue.async { [self] in
-            let snap = Report.snapshot()
             let paused = NowPlaying.pauseIfPlaying()
             let epoch = hal.beginRestart()
             let ok = restartCoreaudiod(interactive: interactive)
             var action = "restarted coreaudiod"
+            var resumeStatus = ""
             if ok {
                 let t0 = Date()
                 let ready = hal.waitForReady(since: epoch)
-                let elapsed = String(format: "%.1fs", Date().timeIntervalSince(t0))
-                action = ready ? "restarted coreaudiod (HAL ready in \(elapsed))"
-                               : "restarted coreaudiod (HAL wait timed out after \(elapsed))"
+                let halElapsed = String(format: "%.1fs", Date().timeIntervalSince(t0))
+                action = ready ? "restarted coreaudiod (HAL ready in \(halElapsed))"
+                               : "restarted coreaudiod (HAL wait timed out after \(halElapsed))"
                 var nudged = false
                 if let paused {
                     // Chromium/Electron AudioServices ignore kAudioHardwarePropertyServiceRestarted
@@ -822,49 +917,57 @@ final class App: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelega
                             action += "; \(nudge.rawValue)"
                         }
                     }
-                    // Only resume if MediaRemote is still targeting the app we paused (avoid
-                    // resuming an unrelated background player if the paused app dropped out).
-                    let activeBundle = NowPlaying.current()?.bundleID
-                    let sameApp = paused.bundleID == nil || activeBundle == nil || activeBundle == paused.bundleID
-                    if sameApp {
-                        NowPlaying.send("play")
+                    if NowPlaying.resumeIfMatching(bundleID: paused.bundleID) {
                         // Confirm audio output actually started. If the player still thinks it's
                         // playing while no output device is running, pause, nudge (if not done),
                         // and retry play once.
-                        if !hal.waitForOutputRunning(timeout: 2.0) && NowPlaying.isPlaying() {
+                        if hal.waitForOutputRunning(timeout: 2.0) {
+                            resumeStatus = " — playback resumed"
+                        } else if NowPlaying.isPlaying() {
                             NowPlaying.send("pause")
                             if !nudged {
                                 let nudge = hal.nudgeClients()
                                 if nudge != .skipped { action += "; \(nudge.rawValue)" }
                             }
-                            Thread.sleep(forTimeInterval: 0.5)
+                            Thread.sleep(forTimeInterval: 0.35)
                             NowPlaying.send("play")
                             let recovered = hal.waitForOutputRunning(timeout: 2.0)
                             action += recovered ? "; retried resume (recovered)" : "; retried resume (no output IO)"
+                            resumeStatus = recovered ? " — playback resumed" : " — playback may need manual resume"
                         }
                     } else {
                         action += "; skipped resume (Now Playing changed)"
+                        resumeStatus = " — Now Playing changed"
                     }
                 }
             } else if paused != nil {
                 NowPlaying.send("play")
             }
+            let totalElapsed = String(format: "%.1fs", Date().timeIntervalSince(startedAt))
             DispatchQueue.main.async {
                 self.restarting = false
                 if ok {
                     self.lastRestart = Date()
                     self.cooldownUntil = Date().addingTimeInterval(self.cooldown)
                 }
+                self.render()
                 if !ok && !interactive && !self.failureNotified {
                     self.failureNotified = true
                     self.logDetection(why: "restart failed")
                 }
             }
-            guard ok else { return }
-            // Clear the "Restarting…" notification; the result is posted as a new one so it alerts on its own.
             UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [restartID])
-            Notifier.post("Restarted coreaudiod", "\(reason). Saving diagnostics to ~/Library/Logs/PopFix.", reveal: url)
-            Report.write(to: url, reason: reason, count: n, action: action, snapshot: snap)
+            guard ok else {
+                if interactive {
+                    Notifier.post("Audio restart cancelled", "coreaudiod was not restarted.", silent: true)
+                }
+                return
+            }
+            // Notify immediately when audio is back (chime confirms sound works); write diagnostics off-queue.
+            Notifier.post("Audio restored", "Ready in \(totalElapsed)\(resumeStatus).", reveal: url)
+            reportQueue.async {
+                Report.write(to: url, reason: reason, count: n, action: action, snapshot: finishSnapshot())
+            }
         }
     }
 
@@ -876,9 +979,10 @@ final class App: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelega
 
     func render() {
         let b = item.button
-        b?.title = spiking ? " ⚠︎ \(count)" : ""
+        let title = restarting ? " ↻" : (spiking ? " ⚠︎ \(count)" : "")
+        b?.title = title
         b?.image = Icons.menuBar
-        b?.imagePosition = spiking ? .imageLeading : .imageOnly
+        b?.imagePosition = title.isEmpty ? .imageOnly : .imageLeading
 
         let m = NSMenu()
         m.addItem(withTitle: "Audio overloads (last \(Int(window))s): \(count)", action: nil, keyEquivalent: "").isEnabled = false
@@ -887,7 +991,13 @@ final class App: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelega
             m.addItem(withTitle: "Last restart: \(f.string(from: t))", action: nil, keyEquivalent: "").isEnabled = false
         }
         m.addItem(.separator())
-        m.addItem(withTitle: "Restart coreaudiod now", action: #selector(restartNow), keyEquivalent: "r").target = self
+        let restartItem = m.addItem(
+            withTitle: restarting ? "Restarting coreaudiod…" : "Restart coreaudiod now",
+            action: restarting ? nil : #selector(restartNow),
+            keyEquivalent: "r"
+        )
+        restartItem.target = self
+        restartItem.isEnabled = !restarting
 
         let auto = m.addItem(withTitle: "Auto-restart on pops", action: #selector(toggleAuto), keyEquivalent: "")
         auto.target = self; auto.state = autoRestart ? .on : .off

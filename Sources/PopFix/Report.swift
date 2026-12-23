@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import UserNotifications
 
 /// Diagnostics saved at each restart, meant to be attached to an Apple Feedback Assistant report.
@@ -8,28 +9,66 @@ enum Report {
         .appendingPathComponent("Library/Logs/PopFix", isDirectory: true)
     static let feedbackAssistant = URL(fileURLWithPath: "/System/Library/CoreServices/Applications/Feedback Assistant.app")
 
+    private static let osVersion: String = ProcessInfo.processInfo.operatingSystemVersionString
+    private static let hwModel: String = {
+        var size = 0
+        guard sysctlbyname("hw.model", nil, &size, nil, 0) == 0, size > 0 else { return "unknown" }
+        var buf = [CChar](repeating: 0, count: size)
+        guard sysctlbyname("hw.model", &buf, &size, nil, 0) == 0 else { return "unknown" }
+        return String(cString: buf)
+    }()
+
     static func newURL() -> URL {
         let f = DateFormatter()
         f.dateFormat = "yyyyMMdd-HHmmss"
         return dir.appendingPathComponent("report-\(f.string(from: Date())).txt")
     }
 
-    private static func out(_ path: String, _ args: [String]) -> String {
-        run(path, args).out.trimmingCharacters(in: .whitespacesAndNewlines)
+    private static func systemHeader() -> String {
+        var level: Int32 = 0
+        var size = MemoryLayout<Int32>.size
+        let pressureLabel: String
+        if sysctlbyname("kern.memorystatus_vm_pressure_level", &level, &size, nil, 0) == 0 {
+            pressureLabel = [1: "normal", 2: "warn", 4: "critical"][level] ?? "\(level)"
+        } else {
+            pressureLabel = "unknown"
+        }
+        var load = [Double](repeating: 0, count: 3)
+        let loadStr = getloadavg(&load, 3) == 3
+            ? String(format: "{ %.2f %.2f %.2f }", load[0], load[1], load[2])
+            : "unknown"
+        return [
+            "macOS: \(osVersion)",
+            "model: \(hwModel)",
+            "loadavg: \(loadStr)",
+            "memory pressure: \(pressureLabel)",
+            "top processes by CPU:",
+        ].joined(separator: "\n")
     }
 
     /// Cheap system state. Capture BEFORE restarting so it reflects what the user was hearing.
     static func snapshot() -> String {
-        let pressure = ["1": "normal", "2": "warn", "4": "critical"]
-        let level = out("/usr/sbin/sysctl", ["-n", "kern.memorystatus_vm_pressure_level"])
+        let header = systemHeader()
         let top = run("/bin/ps", ["-Aro", "pid,%cpu,%mem,comm"]).out.split(separator: "\n").prefix(16)
-        return [
-            "macOS: \(out("/usr/bin/sw_vers", ["-productVersion"])) (\(out("/usr/bin/sw_vers", ["-buildVersion"])))",
-            "model: \(out("/usr/sbin/sysctl", ["-n", "hw.model"]))",
-            "loadavg: \(out("/usr/sbin/sysctl", ["-n", "vm.loadavg"]))",
-            "memory pressure: \(pressure[level] ?? level)",
-            "top processes by CPU:",
-        ].joined(separator: "\n") + "\n" + top.joined(separator: "\n")
+        return header + "\n" + top.joined(separator: "\n")
+    }
+
+    /// Captures in-process metrics immediately (<0.1ms) and runs `ps` in the background so the
+    /// critical restart path never waits on subprocesses. Call the returned closure when writing.
+    static func beginSnapshot() -> () -> String {
+        let header = systemHeader()
+        let group = DispatchGroup()
+        var top = ""
+        group.enter()
+        DispatchQueue.global(qos: .utility).async {
+            top = run("/bin/ps", ["-Aro", "pid,%cpu,%mem,comm"]).out
+                .split(separator: "\n").prefix(16).joined(separator: "\n")
+            group.leave()
+        }
+        return {
+            _ = group.wait(timeout: .now() + 5)
+            return header + "\n" + top
+        }
     }
 
     private static func tally(_ lines: [Substring], pattern: String) -> String {
@@ -119,11 +158,11 @@ enum Notifier {
     /// `offerRestart` adds a "Restart audio now" button and makes a plain click restart too (handled in App's
     /// notification delegate). Posting with an existing `id` replaces that notification.
     static func post(_ title: String, _ body: String, reveal: URL? = nil, offerRestart: Bool = false,
-                     id: String = UUID().uuidString, kind: String? = nil) {
+                     silent: Bool = false, id: String = UUID().uuidString, kind: String? = nil) {
         let c = UNMutableNotificationContent()
         c.title = title
         c.body = body
-        c.sound = .default
+        c.sound = silent ? nil : .default
         if let reveal { c.userInfo["report"] = reveal.path }
         if let kind { c.userInfo["kind"] = kind }
         if offerRestart {
