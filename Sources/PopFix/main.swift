@@ -98,8 +98,40 @@ func restartCoreaudiod(interactive: Bool) -> Bool {
 /// It sees any app that publishes Now Playing (Music, Spotify, browser tabs, VLC, …) and has explicit
 /// pause/play, so there are no toggles and no Automation/Accessibility permissions.
 enum NowPlaying {
+    struct State {
+        let isPlaying: Bool
+        let bundleID: String?
+        let pid: Int32?
+    }
+
+    struct PausedApp {
+        let bundleID: String?
+        let pid: Int32?
+        let isChromium: Bool
+    }
+
     private struct Info: Decodable {
-        struct Payload: Decodable { let isPlaying: Bool? }
+        struct Payload: Decodable {
+            let isPlaying: Bool?
+            let bundleIdentifier: String?
+            let pid: Int32?
+
+            enum CodingKeys: String, CodingKey {
+                case isPlaying, bundleIdentifier
+                case pid = "PID"
+            }
+
+            init(from decoder: Decoder) throws {
+                let c = try decoder.container(keyedBy: CodingKeys.self)
+                isPlaying = try c.decodeIfPresent(Bool.self, forKey: .isPlaying)
+                bundleIdentifier = try c.decodeIfPresent(String.self, forKey: .bundleIdentifier)
+                if let s = try? c.decodeIfPresent(String.self, forKey: .pid) {
+                    pid = Int32(s)
+                } else {
+                    pid = try? c.decodeIfPresent(Int32.self, forKey: .pid)
+                }
+            }
+        }
         let payload: Payload
     }
 
@@ -130,19 +162,33 @@ enum NowPlaying {
         return (p.terminationStatus, data)
     }
 
-    static func isPlaying() -> Bool {
-        guard let r = perl("get"), r.status == 0 else { return false }
-        return (try? JSONDecoder().decode(Info.self, from: r.out))?.payload.isPlaying == true
+    static func current() -> State? {
+        guard let r = perl("get"), r.status == 0,
+              let info = try? JSONDecoder().decode(Info.self, from: r.out) else { return nil }
+        return State(
+            isPlaying: info.payload.isPlaying == true,
+            bundleID: info.payload.bundleIdentifier,
+            pid: info.payload.pid
+        )
     }
+
+    static func isPlaying() -> Bool { current()?.isPlaying == true }
 
     static func send(_ command: String) { _ = perl(command) }
 
-    /// Pauses the current Now Playing app if it is playing; returns whether anything was paused.
-    static func pauseIfPlaying() -> Bool {
-        guard isPlaying() else { return false }
+    /// Pauses the current Now Playing app if it is playing; returns details about what was paused.
+    static func pauseIfPlaying() -> PausedApp? {
+        guard let state = current(), state.isPlaying else { return nil }
+        let chromium = hasChromiumAudioService(pid: state.pid)
         send("pause")
         Thread.sleep(forTimeInterval: 0.2)   // let the player stop IO before coreaudiod is killed
-        return true
+        return PausedApp(bundleID: state.bundleID, pid: state.pid, isChromium: chromium)
+    }
+
+    /// True if `pid` owns a Chromium/Electron AudioService utility helper (`audio.mojom.AudioService`).
+    private static func hasChromiumAudioService(pid: Int32?) -> Bool {
+        guard let pid, pid > 0 else { return false }
+        return run("/usr/bin/pgrep", ["-P", "\(pid)", "-f", "audio.mojom.AudioService"]).status == 0
     }
 }
 
@@ -155,11 +201,19 @@ final class AudioHAL {
         let coreaudiodPID: Int32?
     }
 
+    private static let resetAggregateUIDPrefix = "win.builtby.popfix.reset."
+
     private let system = AudioObjectID(kAudioObjectSystemObject)
     private let queue = DispatchQueue(label: "popfix.hal")
     private let cond = NSCondition()
     private var restartCount = 0
     private var defaultOutChangedSinceRestart = false
+
+    enum NudgeResult: String {
+        case sampleRate = "rate nudge"
+        case aggregate = "device bounce"
+        case skipped = "no nudge"
+    }
 
     func start() {
         // Dispatch HAL notifications on CoreAudio's own thread rather than requiring a CFRunLoop.
@@ -173,6 +227,7 @@ final class AudioHAL {
 
         // Establish our HAL client connection up front so we receive the same reconnect/dOut wave as other apps.
         _ = defaultOutputDeviceID()
+        cleanupStaleResetAggregates()
 
         var restartAddr = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyServiceRestarted,
@@ -296,20 +351,196 @@ final class AudioHAL {
         return AudioObjectGetPropertyData(dev, &addr, 0, nil, &size, &alive) == noErr && alive != 0
     }
 
-    /// True if any audio output device is currently running IO.
-    func isAnyOutputRunning() -> Bool {
+    /// Forces audio clients like Chromium (`AudioManagerMac::HandleDeviceChanges`) that ignore
+    /// `kAudioHardwarePropertyServiceRestarted`—or early-return when the default device comes back
+    /// with the same ID/rate—to flush cached `AUHALStream`s and rebind to the new `coreaudiod`.
+    /// Prefers an invisible nominal sample-rate nudge; falls back to a brief aggregate-device swap
+    /// wrapping the same physical device (for single-rate outputs like AirPods/Bluetooth).
+    func nudgeClients() -> NudgeResult {
+        cleanupStaleResetAggregates()
+        // Never mutate device sample rate or default routing while an output stream is already
+        // active: native AudioQueue/AQMEIO_HAL clients recover on their own and can hit a 30s
+        // "Abandoning I/O cycle because reconfig pending" stall if reconfigured mid-IO.
+        guard !isAnyOutputRunning() else { return .skipped }
+        let dev = defaultOutputDeviceID()
+        guard dev != kAudioObjectUnknown && isAlive(dev) else { return .skipped }
+        if bounceSampleRate(dev) { return .sampleRate }
+        if bounceAggregateDevice(dev) { return .aggregate }
+        return .skipped
+    }
+
+    private func bounceSampleRate(_ dev: AudioDeviceID) -> Bool {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyNominalSampleRate,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var settable: DarwinBoolean = false
+        guard AudioObjectIsPropertySettable(dev, &addr, &settable) == noErr, settable.boolValue else {
+            return false
+        }
+        guard let orig = nominalSampleRate(dev),
+              let alt = alternateSampleRate(dev, excluding: orig) else {
+            return false
+        }
+        guard setNominalSampleRate(dev, alt) == noErr else { return false }
+        let changed = waitForSampleRate(dev, target: alt, timeout: 0.6)
+        if changed {
+            Thread.sleep(forTimeInterval: 0.25)
+        }
+        _ = setNominalSampleRate(dev, orig)
+        _ = waitForSampleRate(dev, target: orig, timeout: 0.6)
+        if changed {
+            Thread.sleep(forTimeInterval: 0.2)
+        }
+        return changed
+    }
+
+    private func bounceAggregateDevice(_ dev: AudioDeviceID) -> Bool {
+        guard let uid = deviceUID(dev), !uid.hasPrefix(Self.resetAggregateUIDPrefix) else { return false }
+        let aggUID = Self.resetAggregateUIDPrefix + UUID().uuidString
+        let desc: [String: Any] = [
+            kAudioAggregateDeviceNameKey: "PopFix Audio Reset",
+            kAudioAggregateDeviceUIDKey: aggUID,
+            kAudioAggregateDeviceSubDeviceListKey: [[kAudioSubDeviceUIDKey: uid]],
+            kAudioAggregateDeviceMasterSubDeviceKey: uid,
+            kAudioAggregateDeviceIsPrivateKey: false,
+        ]
+        var aggID = AudioDeviceID(kAudioObjectUnknown)
+        guard AudioHardwareCreateAggregateDevice(desc as CFDictionary, &aggID) == noErr,
+              aggID != kAudioObjectUnknown else {
+            return false
+        }
+        defer {
+            _ = setDefaultOutputDevice(dev)
+            let restoreEnd = Date().addingTimeInterval(0.5)
+            while Date() < restoreEnd && defaultOutputDeviceID() != dev {
+                Thread.sleep(forTimeInterval: 0.05)
+            }
+            Thread.sleep(forTimeInterval: 0.15)
+            _ = AudioHardwareDestroyAggregateDevice(aggID)
+        }
+
+        let aliveEnd = Date().addingTimeInterval(1.0)
+        while Date() < aliveEnd && !isAlive(aggID) {
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        guard setDefaultOutputDevice(aggID) == noErr else { return false }
+        let switchEnd = Date().addingTimeInterval(0.5)
+        while Date() < switchEnd && defaultOutputDeviceID() != aggID {
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        Thread.sleep(forTimeInterval: 0.3)
+        return true
+    }
+
+    private func cleanupStaleResetAggregates() {
+        for dev in allDeviceIDs() {
+            if let uid = deviceUID(dev), uid.hasPrefix(Self.resetAggregateUIDPrefix) {
+                _ = AudioHardwareDestroyAggregateDevice(dev)
+            }
+        }
+    }
+
+    private func allDeviceIDs() -> [AudioDeviceID] {
         var addr = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyDevices,
             mScope: kAudioObjectPropertyScopeGlobal,
             mElement: kAudioObjectPropertyElementMain
         )
         var size: UInt32 = 0
-        guard AudioObjectGetPropertyDataSize(system, &addr, 0, nil, &size) == noErr, size > 0 else { return false }
+        guard AudioObjectGetPropertyDataSize(system, &addr, 0, nil, &size) == noErr, size > 0 else { return [] }
         let count = Int(size) / MemoryLayout<AudioDeviceID>.size
         var devs = [AudioDeviceID](repeating: 0, count: count)
-        guard AudioObjectGetPropertyData(system, &addr, 0, nil, &size, &devs) == noErr else { return false }
+        guard AudioObjectGetPropertyData(system, &addr, 0, nil, &size, &devs) == noErr else { return [] }
+        return devs
+    }
 
-        for dev in devs {
+    private func deviceUID(_ dev: AudioDeviceID) -> String? {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDeviceUID,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var unmanaged: Unmanaged<CFString>?
+        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        guard AudioObjectGetPropertyData(dev, &addr, 0, nil, &size, &unmanaged) == noErr,
+              let cf = unmanaged?.takeRetainedValue() else {
+            return nil
+        }
+        return cf as String
+    }
+
+    private func setDefaultOutputDevice(_ dev: AudioDeviceID) -> OSStatus {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var id = dev
+        return AudioObjectSetPropertyData(system, &addr, 0, nil, UInt32(MemoryLayout<AudioDeviceID>.size), &id)
+    }
+
+    private func nominalSampleRate(_ dev: AudioDeviceID) -> Float64? {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyNominalSampleRate,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var rate: Float64 = 0
+        var size = UInt32(MemoryLayout<Float64>.size)
+        guard AudioObjectGetPropertyData(dev, &addr, 0, nil, &size, &rate) == noErr else { return nil }
+        return rate
+    }
+
+    private func setNominalSampleRate(_ dev: AudioDeviceID, _ rate: Float64) -> OSStatus {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyNominalSampleRate,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var val = rate
+        return AudioObjectSetPropertyData(dev, &addr, 0, nil, UInt32(MemoryLayout<Float64>.size), &val)
+    }
+
+    private func alternateSampleRate(_ dev: AudioDeviceID, excluding current: Float64) -> Float64? {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyAvailableNominalSampleRates,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(dev, &addr, 0, nil, &size) == noErr, size > 0 else { return nil }
+        let count = Int(size) / MemoryLayout<AudioValueRange>.size
+        var ranges = [AudioValueRange](repeating: AudioValueRange(), count: count)
+        guard AudioObjectGetPropertyData(dev, &addr, 0, nil, &size, &ranges) == noErr else { return nil }
+
+        let supports: (Float64) -> Bool = { target in
+            ranges.contains { $0.mMinimum <= target && target <= $0.mMaximum }
+        }
+        for preferred in [48_000.0, 44_100.0] where abs(preferred - current) > 1.0 && supports(preferred) {
+            return preferred
+        }
+        for r in ranges {
+            if abs(r.mMinimum - current) > 1.0 { return r.mMinimum }
+            if abs(r.mMaximum - current) > 1.0 { return r.mMaximum }
+        }
+        return nil
+    }
+
+    private func waitForSampleRate(_ dev: AudioDeviceID, target: Float64, timeout: TimeInterval) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if let cur = nominalSampleRate(dev), abs(cur - target) < 1.0 { return true }
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        if let cur = nominalSampleRate(dev), abs(cur - target) < 1.0 { return true }
+        return false
+    }
+
+    /// True if any audio output device is currently running IO.
+    func isAnyOutputRunning() -> Bool {
+        for dev in allDeviceIDs() {
             var streamsAddr = AudioObjectPropertyAddress(
                 mSelector: kAudioDevicePropertyStreams,
                 mScope: kAudioDevicePropertyScopeOutput,
@@ -569,7 +800,7 @@ final class App: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelega
         }
         queue.async { [self] in
             let snap = Report.snapshot()
-            let wasPlaying = NowPlaying.pauseIfPlaying()
+            let paused = NowPlaying.pauseIfPlaying()
             let epoch = hal.beginRestart()
             let ok = restartCoreaudiod(interactive: interactive)
             var action = "restarted coreaudiod"
@@ -579,20 +810,43 @@ final class App: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelega
                 let elapsed = String(format: "%.1fs", Date().timeIntervalSince(t0))
                 action = ready ? "restarted coreaudiod (HAL ready in \(elapsed))"
                                : "restarted coreaudiod (HAL wait timed out after \(elapsed))"
-                if wasPlaying {
-                    NowPlaying.send("play")
-                    // Confirm audio output actually started. If the player still thinks it's playing
-                    // while no output device is running (e.g. AudioQueue hit !dev mid-rebind), toggle
-                    // pause/play once to force a fresh AudioDeviceStart on the new device ID.
-                    if !hal.waitForOutputRunning(timeout: 2.0) && NowPlaying.isPlaying() {
-                        NowPlaying.send("pause")
-                        Thread.sleep(forTimeInterval: 0.5)
+                var nudged = false
+                if let paused {
+                    // Chromium/Electron AudioServices ignore kAudioHardwarePropertyServiceRestarted
+                    // and error out if Play arrives before their AUHALStream is flushed, so nudge
+                    // them first while output IO is idle. Native players reconnect on their own.
+                    if paused.isChromium {
+                        let nudge = hal.nudgeClients()
+                        if nudge != .skipped {
+                            nudged = true
+                            action += "; \(nudge.rawValue)"
+                        }
+                    }
+                    // Only resume if MediaRemote is still targeting the app we paused (avoid
+                    // resuming an unrelated background player if the paused app dropped out).
+                    let activeBundle = NowPlaying.current()?.bundleID
+                    let sameApp = paused.bundleID == nil || activeBundle == nil || activeBundle == paused.bundleID
+                    if sameApp {
                         NowPlaying.send("play")
-                        let recovered = hal.waitForOutputRunning(timeout: 2.0)
-                        action += recovered ? "; retried resume (recovered)" : "; retried resume (no output IO)"
+                        // Confirm audio output actually started. If the player still thinks it's
+                        // playing while no output device is running, pause, nudge (if not done),
+                        // and retry play once.
+                        if !hal.waitForOutputRunning(timeout: 2.0) && NowPlaying.isPlaying() {
+                            NowPlaying.send("pause")
+                            if !nudged {
+                                let nudge = hal.nudgeClients()
+                                if nudge != .skipped { action += "; \(nudge.rawValue)" }
+                            }
+                            Thread.sleep(forTimeInterval: 0.5)
+                            NowPlaying.send("play")
+                            let recovered = hal.waitForOutputRunning(timeout: 2.0)
+                            action += recovered ? "; retried resume (recovered)" : "; retried resume (no output IO)"
+                        }
+                    } else {
+                        action += "; skipped resume (Now Playing changed)"
                     }
                 }
-            } else if wasPlaying {
+            } else if paused != nil {
                 NowPlaying.send("play")
             }
             DispatchQueue.main.async {
