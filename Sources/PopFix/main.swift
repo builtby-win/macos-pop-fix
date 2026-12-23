@@ -271,7 +271,19 @@ final class AudioHAL {
     struct Epoch {
         let restartCount: Int
         let deviceID: AudioDeviceID
+        let deviceUID: String?
+        let deviceName: String?
+        let systemOutputUID: String?
+        let inputUID: String?
+        let isBuiltInOutput: Bool
         let coreaudiodPID: Int32?
+    }
+
+    enum RestoreResult {
+        case alreadyMatched
+        case restored(name: String)
+        case fellBackToBuiltIn(expectedName: String)
+        case changed
     }
 
     private static let resetAggregateUIDPrefix = "win.builtby.popfix.reset."
@@ -334,9 +346,17 @@ final class AudioHAL {
         cond.lock()
         let rc = restartCount
         cond.unlock()
+        let outDev = defaultOutputDeviceID()
+        let sysOutDev = defaultDeviceID(kAudioHardwarePropertyDefaultSystemOutputDevice)
+        let inDev = defaultDeviceID(kAudioHardwarePropertyDefaultInputDevice)
         return Epoch(
             restartCount: rc,
-            deviceID: defaultOutputDeviceID(),
+            deviceID: outDev,
+            deviceUID: outDev != kAudioObjectUnknown ? deviceUID(outDev) : nil,
+            deviceName: outDev != kAudioObjectUnknown ? deviceName(outDev) : nil,
+            systemOutputUID: sysOutDev != kAudioObjectUnknown ? deviceUID(sysOutDev) : nil,
+            inputUID: inDev != kAudioObjectUnknown ? deviceUID(inDev) : nil,
+            isBuiltInOutput: outDev != kAudioObjectUnknown && transportType(outDev) == kAudioDeviceTransportTypeBuiltIn,
             coreaudiodPID: Self.coreaudiodPID()
         )
     }
@@ -398,8 +418,12 @@ final class AudioHAL {
     }
 
     func defaultOutputDeviceID() -> AudioDeviceID {
+        defaultDeviceID(kAudioHardwarePropertyDefaultOutputDevice)
+    }
+
+    private func defaultDeviceID(_ selector: AudioObjectPropertySelector) -> AudioDeviceID {
         var addr = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mSelector: selector,
             mScope: kAudioObjectPropertyScopeGlobal,
             mElement: kAudioObjectPropertyElementMain
         )
@@ -409,6 +433,91 @@ final class AudioHAL {
             return AudioDeviceID(kAudioObjectUnknown)
         }
         return dev
+    }
+
+    /// Restores the pre-restart default output device (e.g. AirPods / Bluetooth / USB DAC) if
+    /// `coreaudiod` booted into built-in speakers first and didn't switch back once the external
+    /// device re-activated. Never resumes out loud on speakers if headphones failed to return.
+    func restoreOutputDevice(from epoch: Epoch, timeout: TimeInterval = 6.0) -> RestoreResult {
+        guard let wantUID = epoch.deviceUID else { return .alreadyMatched }
+
+        func restoreAuxiliaryDevices() {
+            if let sysUID = epoch.systemOutputUID,
+               deviceUID(defaultDeviceID(kAudioHardwarePropertyDefaultSystemOutputDevice)) != sysUID,
+               let sysDev = findLiveDevice(uid: sysUID) {
+                _ = setDefaultDevice(kAudioHardwarePropertyDefaultSystemOutputDevice, sysDev)
+            }
+            if let inUID = epoch.inputUID,
+               deviceUID(defaultDeviceID(kAudioHardwarePropertyDefaultInputDevice)) != inUID,
+               let inDev = findLiveDevice(uid: inUID) {
+                _ = setDefaultDevice(kAudioHardwarePropertyDefaultInputDevice, inDev)
+            }
+        }
+
+        let cur = defaultOutputDeviceID()
+        if cur != kAudioObjectUnknown && deviceUID(cur) == wantUID {
+            restoreAuxiliaryDevices()
+            return .alreadyMatched
+        }
+
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            let nowDef = defaultOutputDeviceID()
+            if nowDef != kAudioObjectUnknown && deviceUID(nowDef) == wantUID {
+                restoreAuxiliaryDevices()
+                return .alreadyMatched
+            }
+            if let target = findLiveDevice(uid: wantUID) {
+                let isBT = transportType(target).map {
+                    $0 == kAudioDeviceTransportTypeBluetooth || $0 == kAudioDeviceTransportTypeBluetoothLE
+                } ?? false
+                let requiredStable: TimeInterval = isBT ? 0.7 : 0.25
+                let holdDeadline = Date().addingTimeInterval(3.0)
+                var stableSince: Date?
+
+                // Apply and hold: macOS's mediaremoted can clear the transient default output back
+                // to speakers ~150ms after coreaudiod reconnects; re-assert until the route holds
+                // continuously for `requiredStable` (which also covers Bluetooth config/volume sync).
+                _ = setDefaultDevice(kAudioHardwarePropertyDefaultOutputDevice, target)
+                restoreAuxiliaryDevices()
+
+                while Date() < holdDeadline {
+                    let curDef = defaultOutputDeviceID()
+                    if curDef != kAudioObjectUnknown && deviceUID(curDef) == wantUID {
+                        if stableSince == nil { stableSince = Date() }
+                        if let s = stableSince, Date().timeIntervalSince(s) >= requiredStable {
+                            restoreAuxiliaryDevices()
+                            return .restored(name: epoch.deviceName ?? "previous output")
+                        }
+                    } else {
+                        stableSince = nil
+                        if let liveTarget = findLiveDevice(uid: wantUID) {
+                            _ = setDefaultDevice(kAudioHardwarePropertyDefaultOutputDevice, liveTarget)
+                            restoreAuxiliaryDevices()
+                        }
+                    }
+                    Thread.sleep(forTimeInterval: 0.05)
+                }
+
+                let settled = defaultOutputDeviceID()
+                if settled != kAudioObjectUnknown && deviceUID(settled) == wantUID {
+                    return .restored(name: epoch.deviceName ?? "previous output")
+                }
+                break
+            }
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+
+        let finalDef = defaultOutputDeviceID()
+        if !epoch.isBuiltInOutput && finalDef != kAudioObjectUnknown
+            && transportType(finalDef) == kAudioDeviceTransportTypeBuiltIn {
+            return .fellBackToBuiltIn(expectedName: epoch.deviceName ?? "previous output")
+        }
+        return .changed
+    }
+
+    private func findLiveDevice(uid: String) -> AudioDeviceID? {
+        allDeviceIDs().first { deviceUID($0) == uid && isAlive($0) }
     }
 
     func isAlive(_ dev: AudioDeviceID) -> Bool {
@@ -442,6 +551,12 @@ final class AudioHAL {
     }
 
     private func bounceSampleRate(_ dev: AudioDeviceID) -> Bool {
+        // Never change sample rate on Bluetooth devices (e.g. AirPods 48 kHz ↔ 24 kHz triggers a
+        // slow, audible A2DP ↔ HFP headset profile switch); fall back to aggregate bounce instead.
+        if let trans = transportType(dev),
+           trans == kAudioDeviceTransportTypeBluetooth || trans == kAudioDeviceTransportTypeBluetoothLE {
+            return false
+        }
         var addr = AudioObjectPropertyAddress(
             mSelector: kAudioDevicePropertyNominalSampleRate,
             mScope: kAudioObjectPropertyScopeGlobal,
@@ -529,8 +644,17 @@ final class AudioHAL {
     }
 
     private func deviceUID(_ dev: AudioDeviceID) -> String? {
+        stringProperty(dev, kAudioDevicePropertyDeviceUID)
+    }
+
+    private func deviceName(_ dev: AudioDeviceID) -> String? {
+        stringProperty(dev, kAudioObjectPropertyName)
+    }
+
+    private func stringProperty(_ dev: AudioDeviceID, _ selector: AudioObjectPropertySelector) -> String? {
+        guard dev != kAudioObjectUnknown else { return nil }
         var addr = AudioObjectPropertyAddress(
-            mSelector: kAudioDevicePropertyDeviceUID,
+            mSelector: selector,
             mScope: kAudioObjectPropertyScopeGlobal,
             mElement: kAudioObjectPropertyElementMain
         )
@@ -543,9 +667,25 @@ final class AudioHAL {
         return cf as String
     }
 
-    private func setDefaultOutputDevice(_ dev: AudioDeviceID) -> OSStatus {
+    private func transportType(_ dev: AudioDeviceID) -> UInt32? {
+        guard dev != kAudioObjectUnknown else { return nil }
         var addr = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mSelector: kAudioDevicePropertyTransportType,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var val: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        return AudioObjectGetPropertyData(dev, &addr, 0, nil, &size, &val) == noErr ? val : nil
+    }
+
+    private func setDefaultOutputDevice(_ dev: AudioDeviceID) -> OSStatus {
+        setDefaultDevice(kAudioHardwarePropertyDefaultOutputDevice, dev)
+    }
+
+    private func setDefaultDevice(_ selector: AudioObjectPropertySelector, _ dev: AudioDeviceID) -> OSStatus {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: selector,
             mScope: kAudioObjectPropertyScopeGlobal,
             mElement: kAudioObjectPropertyElementMain
         )
@@ -594,8 +734,8 @@ final class AudioHAL {
             return preferred
         }
         for r in ranges {
-            if abs(r.mMinimum - current) > 1.0 { return r.mMinimum }
-            if abs(r.mMaximum - current) > 1.0 { return r.mMaximum }
+            if r.mMinimum >= 44_100.0 && abs(r.mMinimum - current) > 1.0 { return r.mMinimum }
+            if r.mMaximum >= 44_100.0 && abs(r.mMaximum - current) > 1.0 { return r.mMaximum }
         }
         return nil
     }
@@ -905,12 +1045,26 @@ final class App: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelega
                 let halElapsed = String(format: "%.1fs", Date().timeIntervalSince(t0))
                 action = ready ? "restarted coreaudiod (HAL ready in \(halElapsed))"
                                : "restarted coreaudiod (HAL wait timed out after \(halElapsed))"
+                let restored = hal.restoreOutputDevice(from: epoch)
                 var nudged = false
-                if let paused {
+                var skipResumeForSpeakers = false
+                switch restored {
+                case .alreadyMatched:
+                    break
+                case .restored(let name):
+                    action += "; restored output (\(name))"
+                case .fellBackToBuiltIn(let expectedName):
+                    action += "; \(expectedName) did not reconnect (kept paused to avoid speakers)"
+                    resumeStatus = " — \(expectedName) didn't reconnect; kept paused"
+                    skipResumeForSpeakers = true
+                case .changed:
+                    action += "; default output changed"
+                }
+                if let paused, !skipResumeForSpeakers {
                     // Chromium/Electron AudioServices ignore kAudioHardwarePropertyServiceRestarted
                     // and error out if Play arrives before their AUHALStream is flushed, so nudge
                     // them first while output IO is idle. Native players reconnect on their own.
-                    if paused.isChromium {
+                    if paused.isChromium && !nudged {
                         let nudge = hal.nudgeClients()
                         if nudge != .skipped {
                             nudged = true
